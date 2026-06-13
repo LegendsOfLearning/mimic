@@ -47,6 +47,13 @@ defmodule NotCopiedModule do
   def inc(counter), do: counter - 1
 end
 
+defmodule LazyCopyTarget do
+  @moduledoc false
+  # Marked for copying in test_helper but stubbed by no other test, so it stays
+  # uncopied until the lazy-copy test forces the first copy.
+  def value, do: 0
+end
+
 defmodule Structs do
   @moduledoc false
   @enforce_keys [:foo, :bar]

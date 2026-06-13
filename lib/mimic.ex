@@ -367,6 +367,10 @@ defmodule Mimic do
     with :ok <- ensure_module_not_copied(module),
          {:module, module} <- Code.ensure_compiled(module),
          :ok <- Mimic.Server.mark_to_copy(module, opts) do
+      # Cover-compiled modules must be copied up front so coverage instrumentation
+      # is in place before any test runs; lazy copying would miss early calls.
+      if Mimic.Cover.enabled_for?(module), do: Mimic.Server.ensure_copied(module)
+
       if repeat_until_failure?() do
         ExUnit.after_suite(fn _ -> Mimic.Server.soft_reset(module) end)
       else

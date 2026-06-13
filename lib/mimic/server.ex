@@ -14,7 +14,9 @@ defmodule Mimic.Server do
               modules_to_be_copied: MapSet.new(),
               reset_tasks: %{},
               modules_opts: %{},
-              call_history: %{}
+              call_history: %{},
+              copy_jobs: %{},
+              copy_refs: %{}
   end
 
   defmodule Expectation do
@@ -42,29 +44,37 @@ defmodule Mimic.Server do
   @spec stub(module, atom, arity, function) ::
           {:ok, module} | {:error, :not_global_owner} | {:error, {:module_not_copied, module}}
   def stub(module, fn_name, arity, func) do
-    GenServer.call(__MODULE__, {:stub, module, fn_name, func, arity, self()}, @long_timeout)
+    with :ok <- ensure_copied(module) do
+      GenServer.call(__MODULE__, {:stub, module, fn_name, func, arity, self()}, @long_timeout)
+    end
   end
 
   @spec stub(module) ::
           {:ok, module} | {:error, :not_global_owner} | {:error, {:module_not_copied, module}}
   def stub(module) do
-    GenServer.call(__MODULE__, {:stub, module, self()}, @long_timeout)
+    with :ok <- ensure_copied(module) do
+      GenServer.call(__MODULE__, {:stub, module, self()}, @long_timeout)
+    end
   end
 
   @spec stub_with(module, module) ::
           {:ok, module} | {:error, :not_global_owner} | {:error, {:module_not_copied, module}}
   def stub_with(module, mocking_module) do
-    GenServer.call(__MODULE__, {:stub_with, module, mocking_module, self()}, @long_timeout)
+    with :ok <- ensure_copied(module) do
+      GenServer.call(__MODULE__, {:stub_with, module, mocking_module, self()}, @long_timeout)
+    end
   end
 
   @spec expect(module, atom, arity, non_neg_integer, function) ::
           {:ok, module} | {:error, :not_global_owner} | {:error, {:module_not_copied, module}}
   def expect(module, fn_name, arity, num_calls, func) do
-    GenServer.call(
-      __MODULE__,
-      {:expect, {module, fn_name, func, arity}, num_calls, self()},
-      @long_timeout
-    )
+    with :ok <- ensure_copied(module) do
+      GenServer.call(
+        __MODULE__,
+        {:expect, {module, fn_name, func, arity}, num_calls, self()},
+        @long_timeout
+      )
+    end
   end
 
   @spec set_global_mode(pid) :: :ok
@@ -107,9 +117,28 @@ defmodule Mimic.Server do
     GenServer.call(__MODULE__, {:marked_to_copy?, module}, @long_timeout)
   end
 
-  @spec get_calls(module, atom, arity) :: {:ok, list(list(term))} | {:error, :not_found}
+  @spec get_calls(module, atom, arity) :: {:ok, list(list(term))} | {:error, {:module_not_copied, module}}
   def get_calls(module, fn_name, arity) do
-    GenServer.call(__MODULE__, {:get_calls, {module, fn_name, arity}, self()})
+    with :ok <- ensure_copied(module) do
+      GenServer.call(__MODULE__, {:get_calls, {module, fn_name, arity}, self()})
+    end
+  end
+
+  @doc """
+  Copies `module` if it has been marked but not yet copied.
+
+  The mock is generated and loaded in a worker process spawned by the server, so
+  the server's own message loop is never occupied by compilation. Callers that
+  ask for the same module while a copy is in flight wait on the same worker and
+  are all replied to when it finishes.
+  """
+  @spec ensure_copied(module) :: :ok | {:error, {:module_not_copied, module}}
+  def ensure_copied(module) do
+    if Mimic.Module.copied?(module) do
+      :ok
+    else
+      GenServer.call(__MODULE__, {:ensure_copied, module}, @long_timeout)
+    end
   end
 
   def apply(module, fn_name, args) do
@@ -195,15 +224,47 @@ defmodule Mimic.Server do
     {:noreply, clear_data_from_pid(pid, state)}
   end
 
-  def handle_info({:DOWN, _ref, :process, pid, _reason}, state) do
-    new_state =
-      if MapSet.member?(state.verify_on_exit, pid) do
-        state
-      else
-        clear_data_from_pid(pid, state)
-      end
+  # A copy worker finished generating and loading the mock. Reply to every
+  # caller that was waiting on this module and record the beam info for cover.
+  def handle_info({:copy_succeeded, module, result}, state) do
+    case Map.pop(state.copy_jobs, module) do
+      {nil, _} ->
+        {:noreply, state}
 
-    {:noreply, new_state}
+      {%{ref: ref, waiters: waiters}, copy_jobs} ->
+        Process.demonitor(ref, [:flush])
+        Enum.each(waiters, &GenServer.reply(&1, :ok))
+
+        modules_beam =
+          case result do
+            {beam_file, coverdata_path} ->
+              Map.put(state.modules_beam, module, {beam_file, coverdata_path})
+
+            :ok ->
+              state.modules_beam
+          end
+
+        {:noreply,
+         %{
+           state
+           | copy_jobs: copy_jobs,
+             copy_refs: Map.delete(state.copy_refs, ref),
+             modules_beam: modules_beam
+         }}
+    end
+  end
+
+  def handle_info({:DOWN, ref, :process, pid, _reason}, state) do
+    cond do
+      Map.has_key?(state.copy_refs, ref) ->
+        {:noreply, fail_copy(ref, state)}
+
+      MapSet.member?(state.verify_on_exit, pid) ->
+        {:noreply, state}
+
+      true ->
+        {:noreply, clear_data_from_pid(pid, state)}
+    end
   end
 
   # Reset task has successfully finished
@@ -309,9 +370,25 @@ defmodule Mimic.Server do
     end
   end
 
+  def handle_call({:ensure_copied, module}, from, state) do
+    cond do
+      Mimic.Module.copied?(module) ->
+        {:reply, :ok, state}
+
+      not marked_to_copy?(module, state) ->
+        {:reply, {:error, {:module_not_copied, module}}, state}
+
+      Map.has_key?(state.copy_jobs, module) ->
+        copy_jobs = update_in(state.copy_jobs, [module, :waiters], &[from | &1])
+        {:noreply, %{state | copy_jobs: copy_jobs}}
+
+      true ->
+        {:noreply, start_copy(module, from, state)}
+    end
+  end
+
   def handle_call({:stub, module, fn_name, func, arity, owner}, _from, state) do
-    with {:ok, state} <- ensure_module_copied(module, state),
-         true <- valid_mode?(state, owner),
+    with true <- valid_mode?(state, owner),
          func <- maybe_typecheck_func(module, fn_name, func) do
       monitor_if_not_verify_on_exit(owner, state.verify_on_exit)
 
@@ -323,17 +400,13 @@ defmodule Mimic.Server do
          | stubs: put_in(state.stubs, [Access.key(owner, %{}), {module, fn_name, arity}], func)
        }}
     else
-      {:error, reason} ->
-        {:reply, {:error, reason}, state}
-
       false ->
         {:reply, {:error, :not_global_owner}, state}
     end
   end
 
   def handle_call({:stub, module, owner}, _from, state) do
-    with {:ok, state} <- ensure_module_copied(module, state),
-         true <- valid_mode?(state, owner) do
+    if valid_mode?(state, owner) do
       monitor_if_not_verify_on_exit(owner, state.verify_on_exit)
 
       :ets.insert_new(__MODULE__, {{owner, module}, owner})
@@ -350,17 +423,12 @@ defmodule Mimic.Server do
 
       {:reply, {:ok, module}, %{state | stubs: stubs}}
     else
-      {:error, reason} ->
-        {:reply, {:error, reason}, state}
-
-      false ->
-        {:reply, {:error, :not_global_owner}, state}
+      {:reply, {:error, :not_global_owner}, state}
     end
   end
 
   def handle_call({:stub_with, mocked_module, mocking_module, owner}, _from, state) do
-    with {:ok, state} <- ensure_module_copied(mocked_module, state),
-         true <- valid_mode?(state, owner) do
+    if valid_mode?(state, owner) do
       monitor_if_not_verify_on_exit(owner, state.verify_on_exit)
 
       :ets.insert_new(__MODULE__, {{owner, mocked_module}, owner})
@@ -402,17 +470,12 @@ defmodule Mimic.Server do
 
       {:reply, {:ok, mocked_module}, %{state | stubs: stubs}}
     else
-      {:error, reason} ->
-        {:reply, {:error, reason}, state}
-
-      false ->
-        {:reply, {:error, :not_global_owner}, state}
+      {:reply, {:error, :not_global_owner}, state}
     end
   end
 
   def handle_call({:expect, {module, fn_name, func, arity}, num_calls, owner}, _from, state) do
-    with {:ok, state} <- ensure_module_copied(module, state),
-         true <- valid_mode?(state, owner),
+    with true <- valid_mode?(state, owner),
          func <- maybe_typecheck_func(module, fn_name, func) do
       monitor_if_not_verify_on_exit(owner, state.verify_on_exit)
 
@@ -429,9 +492,6 @@ defmodule Mimic.Server do
 
       {:reply, {:ok, module}, %{state | expectations: expectations}}
     else
-      {:error, reason} ->
-        {:reply, {:error, reason}, state}
-
       false ->
         {:reply, {:error, :not_global_owner}, state}
     end
@@ -529,23 +589,15 @@ defmodule Mimic.Server do
     if marked_to_copy?(module, state) do
       {:reply, {:error, {:module_already_copied, module}}, state}
     else
-      # If cover is enabled call ensure_module_copied now
-      # Otherwise just store that the module that will be copied
-      # and ensure_module_copied/2 will copy it when
-      # expect, stub, reject is called
+      # Record that the module should be copied and stash its copy options. The
+      # actual copy happens lazily on the first stub/expect/reject (or eagerly
+      # from Mimic.copy/2 when the module is cover-compiled), always via a worker
+      # process so the server's message loop is never blocked by compilation.
       state = %{
         state
         | modules_to_be_copied: MapSet.put(state.modules_to_be_copied, module),
           modules_opts: Map.put(state.modules_opts, module, opts)
       }
-
-      state =
-        if Cover.enabled_for?(module) do
-          {:ok, state} = ensure_module_copied(module, state)
-          state
-        else
-          state
-        end
 
       {:reply, :ok, state}
     end
@@ -560,18 +612,12 @@ defmodule Mimic.Server do
         _ -> owner_pid
       end
 
-    case ensure_module_copied(module, state) do
-      {:ok, state} ->
-        case pop_in(state.call_history, [Access.key(caller_pid, %{}), {module, fn_name, arity}]) do
-          {calls, call_history} when is_list(calls) ->
-            {:reply, {:ok, Enum.reverse(calls)}, %{state | call_history: call_history}}
+    case pop_in(state.call_history, [Access.key(caller_pid, %{}), {module, fn_name, arity}]) do
+      {calls, call_history} when is_list(calls) ->
+        {:reply, {:ok, Enum.reverse(calls)}, %{state | call_history: call_history}}
 
-          {nil, _} ->
-            {:reply, {:ok, []}, state}
-        end
-
-      {:error, reason} ->
-        {:reply, {:error, reason}, state}
+      {nil, _} ->
+        {:reply, {:ok, []}, state}
     end
   end
 
@@ -596,23 +642,38 @@ defmodule Mimic.Server do
     end
   end
 
-  defp ensure_module_copied(module, state) do
-    cond do
-      Mimic.Module.copied?(module) ->
-        {:ok, state}
+  # Spawn a monitored worker that generates and loads the mock, then reports back.
+  # Running the compile here, off the server's own message loop, is what keeps
+  # dispatch and every other call responsive while a module is being copied.
+  defp start_copy(module, from, state) do
+    server = self()
+    opts = state.modules_opts[module]
 
-      MapSet.member?(state.modules_to_be_copied, module) ->
-        case Mimic.Module.replace!(module, state.modules_opts[module]) do
-          {beam_file, coverdata_path} ->
-            modules_beam = Map.put(state.modules_beam, module, {beam_file, coverdata_path})
-            {:ok, %{state | modules_beam: modules_beam}}
+    {_pid, ref} =
+      spawn_monitor(fn ->
+        result = Mimic.Module.replace!(module, opts)
+        send(server, {:copy_succeeded, module, result})
+      end)
 
-          :ok ->
-            {:ok, state}
-        end
+    %{
+      state
+      | copy_jobs: Map.put(state.copy_jobs, module, %{ref: ref, waiters: [from]}),
+        copy_refs: Map.put(state.copy_refs, ref, module)
+    }
+  end
 
-      true ->
-        {:error, {:module_not_copied, module}}
+  # A copy worker died before reporting success (the module could not be copied).
+  # Surface the same error a never-marked module would to each waiting caller.
+  defp fail_copy(ref, state) do
+    {module, copy_refs} = Map.pop(state.copy_refs, ref)
+
+    case Map.pop(state.copy_jobs, module) do
+      {%{waiters: waiters}, copy_jobs} ->
+        Enum.each(waiters, &GenServer.reply(&1, {:error, {:module_not_copied, module}}))
+        %{state | copy_jobs: copy_jobs, copy_refs: copy_refs}
+
+      {nil, _} ->
+        %{state | copy_refs: copy_refs}
     end
   end
 
